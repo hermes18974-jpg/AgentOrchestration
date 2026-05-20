@@ -19,13 +19,16 @@ def cli():
 
     deploy_parser = subparsers.add_parser("deploy", help="Deploy an agent")
     deploy_parser.add_argument("manifest", help="Path to agent manifest file")
+    deploy_parser.add_argument("--output", "-o", choices=["json", "text", "yaml"], default="text", help="Output mode")
 
     status_parser = subparsers.add_parser("status", help="Show agent status")
     status_parser.add_argument("--watch", "-w", action="store_true", help="Watch mode")
+    status_parser.add_argument("--output", "-o", choices=["json", "text", "yaml"], default="text", help="Output mode")
 
     logs_parser = subparsers.add_parser("logs", help="View agent logs")
     logs_parser.add_argument("agent_id", help="Agent ID")
     logs_parser.add_argument("--tail", "-t", type=int, default=50, help="Number of lines")
+    logs_parser.add_argument("--output", "-o", choices=["json", "text", "yaml"], default="text", help="Output mode")
 
     args = parser.parse_args()
 
