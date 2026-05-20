@@ -2,7 +2,40 @@
 
 import functools
 import asyncio
+import re
 from typing import Any, Callable, Dict, Optional
+
+# Lightweight semantic version pattern: MAJOR.MINOR.PATCH with optional pre-release
+_SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z\-]+(?:\.[0-9A-Za-z\-]+)*)?"
+    r"(?:\+[0-9A-Za-z\-]+(?:\.[0-9A-Za-z\-]+)*)?$"
+)
+
+
+def _validate_version(version: str) -> str:
+    """Validate that a version string follows semantic versioning.
+
+    Args:
+        version: Version string to validate.
+
+    Returns:
+        The validated version string.
+
+    Raises:
+        ValueError: If the version string is not valid semver.
+    """
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError(
+            f"Invalid agent version: {version!r}. "
+            "Version must be a non-empty string matching semantic versioning (e.g. '1.0.0')."
+        )
+    if not _SEMVER_RE.match(version.strip()):
+        raise ValueError(
+            f"Invalid agent version: {version!r}. "
+            "Version must follow semantic versioning (MAJOR.MINOR.PATCH with optional pre-release/build)."
+        )
+    return version.strip()
 
 
 def task(name: Optional[str] = None, retries: int = 0, timeout: int = 300):
@@ -30,7 +63,14 @@ def task(name: Optional[str] = None, retries: int = 0, timeout: int = 300):
 
 
 def agent(name: str, version: str = "1.0.0", description: str = ""):
-    """Decorator for marking a class as an agent definition."""
+    """Decorator for marking a class as an agent definition.
+
+    The version parameter must follow semantic versioning (e.g. '1.0.0',
+    '2.1.0-alpha', '1.0.0+build.1'). Invalid versions raise ValueError at
+    decoration time so deployment tooling can catch misconfigurations early.
+    """
+    version = _validate_version(version)
+
     def decorator(cls: type) -> type:
         cls.__agent_config__ = {
             "name": name,
