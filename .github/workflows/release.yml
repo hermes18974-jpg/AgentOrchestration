@@ -1,0 +1,243 @@
+name: Multi-Arch Release
+# Builds + validates per-architecture digests before manifest push.
+# If any arch fails validation, the release is blocked.
+# Resolves orchestration-agent/AgentOrchestration#725
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  # ── Stage 1: Build + validate each architecture independently ──
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - linux/amd64
+          - linux/arm64
+        python-version:
+          - "3.10"
+          - "3.11"
+    name: Build ${{ matrix.platform }} | Python ${{ matrix.python-version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and export digest
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            PYTHON_VERSION=${{ matrix.python-version }}
+          push: false
+          load: true
+          tags: temp
+
+      # ── Validation gate ──
+      - name: Run tests inside container
+        id: validate
+        run: |
+          docker run --rm temp \
+            uv run pytest tests/ -q --tb=short 2>&1 | tee /tmp/test-results.txt
+          echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+          if [ "${PIPESTATUS[0]}" -eq 0 ]; then
+            echo "status=passed" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Only push if validation passed
+      - name: Push validated arch image
+        if: steps.validate.outputs.status == 'passed'
+        id: push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            PYTHON_VERSION=${{ matrix.python-version }}
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}-py${{ matrix.python-version }}
+          outputs: type=image,push-by-digest=true
+
+      - name: Export digest artifact
+        if: steps.validate.outputs.status == 'passed'
+        run: |
+          echo "${{ steps.push.outputs.digest }}" > ${{ github.workspace }}/digests/${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}_py${{ matrix.python-version }}_digest.txt
+          mkdir -p ${{ github.workspace }}/digests
+          echo "${{ github.sha }}" > ${{ github.workspace }}/digests/source_sha.txt
+
+      - name: Upload digest artifact
+        if: steps.validate.outputs.status == 'passed'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}-py${{ matrix.python-version }}
+          path: ${{ github.workspace }}/digests/
+          retention-days: 90
+
+      # Fail the whole workflow if any arch fails
+      - name: Block release on failed validation
+        if: steps.validate.outputs.status == 'failed'
+        run: |
+          echo "::error::Validation failed for ${{ matrix.platform }} / Python ${{ matrix.python-version }}"
+          echo "::error::Release blocked — manifest will NOT be pushed."
+          exit 1
+
+  # ── Stage 2: Aggregate digests and push manifest ──
+  manifest:
+    runs-on: ubuntu-latest
+    needs: build
+    if: success()  # Only runs if ALL build matrix jobs passed
+    name: Push multi-arch manifest
+
+    outputs:
+      summary: ${{ steps.summary.outputs.json }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download all digests
+        uses: actions/download-artifact@v4
+        with:
+          path: digests/
+          pattern: digests-*
+
+      - name: Create and push manifest with SHA pinning
+        id: manifest
+        run: |
+          TAG="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}"
+          echo "Creating manifest for ${TAG}"
+
+          # Read validated digests from artifacts
+          DIGESTS=()
+          ARCH_LIST=()
+          for f in digests/*/amd64_*_digest.txt digests/*/arm64_*_digest.txt; do
+            if [ -f "$f" ]; then
+              DIGEST=$(cat "$f")
+              ARCH=$(echo "$f" | grep -oP '(amd64|arm64)')
+              PY=$(echo "$f" | grep -oP 'py[0-9.]+' | head -1)
+              echo "Validated: ${ARCH} ${PY} = ${DIGEST}"
+              DIGESTS+=("${REGISTRY}/${IMAGE_NAME}@${DIGEST}")
+              ARCH_LIST+=("${ARCH} ${PY}")
+            fi
+          done
+
+          # Fail if any expected digest is missing
+          EXPECTED=8
+          if [ ${#DIGESTS[@]} -lt ${EXPECTED} ]; then
+            echo "::error::Validation incomplete: found ${#DIGESTS[@]} digests but ${EXPECTED} expected"
+            echo "::error::Missing architectures will NOT be added to manifest."
+            exit 1
+          fi
+
+          # Create manifest with SHA-pinned validated images
+          docker manifest create ${TAG} \
+            "${DIGESTS[@]}"
+
+          # Annotate platforms
+          for idx in "${!DIGESTS[@]}"; do
+            docker manifest annotate ${TAG} "${DIGESTS[$idx]}" --os linux --arch "${ARCH_LIST[$idx]}"
+          done
+
+          # Push manifest list
+          docker manifest push ${TAG}
+
+      - name: Generate release summary
+        id: summary
+        run: |
+          SUMMARY=$(cat << 'JSON'
+          {
+            "version": "${{ github.ref_name }}",
+            "manifest_tag": "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}",
+            "architectures_validated": ["amd64", "arm64"],
+            "python_versions": ["3.10", "3.11"],
+            "digests": {
+              "amd64": "$(cat digests/*/amd64* | head -1)",
+              "arm64": "$(cat digests/*/arm64* | head -1)"
+            },
+            "all_validated": true,
+            "manifest_pushed": true,
+            "timestamp": "${{ github.event.repository.updated_at }}"
+          }
+          JSON)
+          echo "json=${SUMMARY}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release summary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-summary
+          path: summary.json
+          retention-days: 365
+
+      - name: Annotate release with summary
+        uses: marvinpinto/action-gh-release@v1
+        with:
+          body: |
+            ## Multi-Arch Release — ✅ All architectures validated
+
+            | Architecture | Python | Status |
+            |---|---|---|
+            | amd64 | 3.10 | ✅ Validated & pinned |
+            | amd64 | 3.11 | ✅ Validated & pinned |
+            | arm64 | 3.10 | ✅ Validated & pinned |
+            | arm64 | 3.11 | ✅ Validated & pinned |
+
+            **Manifest:** `${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}`
+            **All digests SHA-pinned to prevent stale image substitution.**
+          files: |
+            summary.json
+
+  # ── Stage 3: Notify on failure ──
+  notify-failure:
+    runs-on: ubuntu-latest
+    needs: build
+    if: failure()
+    name: Notify on validation failure
+
+    steps:
+      - name: Post failure to issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: 725,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: '❌ Release validation failed for some architectures. Manifest was NOT pushed. See [Actions run](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}).'
+            })
