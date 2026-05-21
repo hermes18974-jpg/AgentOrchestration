@@ -17,10 +17,14 @@ def task(name: Optional[str] = None, retries: int = 0, timeout: int = 300):
         @functools.wraps(func)
         async def wrapper(*args, **kwargs):
             try:
-                result = await asyncio.wait_for(
-                    func(*args, **kwargs),
-                    timeout=timeout,
-                )
+                if asyncio.iscoroutinefunction(func):
+                    coro = func(*args, **kwargs)
+                else:
+                    loop = asyncio.get_running_loop()
+                    coro = loop.run_in_executor(
+                        None, functools.partial(func, *args, **kwargs)
+                    )
+                result = await asyncio.wait_for(coro, timeout=timeout)
                 return result
             except asyncio.TimeoutError:
                 raise TimeoutError(f"Task {name or func.__name__} timed out after {timeout}s")
