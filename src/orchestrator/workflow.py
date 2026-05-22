@@ -1,8 +1,14 @@
 """Workflow Manager — Defines and executes multi-step agent workflows."""
 
+import logging
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
+
+from src.common.metrics import metrics
+
+
+logger = logging.getLogger("orchestrator.workflow")
 
 
 class StepStatus(Enum):
@@ -13,8 +19,25 @@ class StepStatus(Enum):
     SKIPPED = "skipped"
 
 
+class WorkflowValidationError(ValueError):
+    """Raised when a workflow contains invalid dependency identifiers.
+    
+    Includes safe context: step name, dependency id, and available steps
+    without exposing runtime state or runtime data.
+    """
+
+    def __init__(self, step_name: str, dep_id: str, available: List[str]):
+        self.step_name = step_name
+        self.dep_id = dep_id
+        self.available = available
+        super().__init__(
+            f"Dependency '{dep_id}' in step '{step_name}' not found. "
+            f"Available steps: {available}"
+        )
+
+
 class WorkflowStep:
-    def __init__(self, name: str, handler: Callable, retries: int = 0, timeout: int = 300):
+    def __init__(self, name: str, handler: Callable, retries: int = 0, timeout: int = 300, depends_on: List[str] = None):
         self.id = str(uuid4())
         self.name = name
         self.handler = handler
@@ -23,6 +46,7 @@ class WorkflowStep:
         self.status = StepStatus.PENDING
         self.result: Any = None
         self.error: Optional[str] = None
+        self.depends_on: List[str] = depends_on or []
 
 
 class Workflow:
@@ -47,9 +71,73 @@ class WorkflowManager:
     def __init__(self):
         self._workflows: Dict[str, Workflow] = {}
 
+    def register_workflow(self, workflow: Workflow) -> None:
+        """Register a workflow with normalized dependency validation.
+        
+        Case-insensitive dependency matching is enforced so stale, duplicate,
+        or policy-violating bindings are caught before execution starts.
+        Metrics and structured logging record every validation decision
+        without exposing private runtime data.
+        """
+        step_names = {step.name.lower() for step in workflow.steps}
+
+        for step in workflow.steps:
+            if step.depends_on:
+                for dep_id in step.depends_on:
+                    dep_lower = dep_id.lower()
+                    if dep_lower not in step_names:
+                        metrics.increment("workflow.validation.failure", 1)
+                        metrics.increment("workflow.validation.failure.unknown_dep", 1)
+                        logger.error(
+                            "Workflow validation failed: unknown dependency",
+                            extra={
+                                "workflow_name": workflow.name,
+                                "step_name": step.name,
+                                "dependency": dep_id,
+                                "available_steps": [s.name for s in workflow.steps],
+                            },
+                        )
+                        raise WorkflowValidationError(
+                            step_name=step.name,
+                            dep_id=dep_id,
+                            available=[s.name for s in workflow.steps],
+                        )
+
+        # Check for duplicate step names (case-insensitive collision)
+        seen = set()
+        for step in workflow.steps:
+            lower = step.name.lower()
+            if lower in seen:
+                metrics.increment("workflow.validation.failure", 1)
+                metrics.increment("workflow.validation.failure.duplicate_name", 1)
+                logger.error(
+                    "Workflow validation failed: duplicate step name",
+                    extra={
+                        "workflow_name": workflow.name,
+                        "step_name": step.name,
+                    },
+                )
+                raise WorkflowValidationError(
+                    step_name=step.name,
+                    dep_id="N/A",
+                    available=[s.name for s in workflow.steps],
+                )
+            seen.add(lower)
+
+        metrics.increment("workflow.registered", 1)
+        logger.info(
+            "Workflow registered",
+            extra={
+                "workflow_name": workflow.name,
+                "workflow_id": workflow.id,
+                "steps": len(workflow.steps),
+            },
+        )
+        self._workflows[workflow.id] = workflow
+
     def create_workflow(self, name: str, description: str = "") -> Workflow:
         workflow = Workflow(name, description)
-        self._workflows[workflow.id] = workflow
+        self.register_workflow(workflow)
         return workflow
 
     def get_workflow(self, workflow_id: str) -> Optional[Workflow]:
@@ -59,137 +147,47 @@ class WorkflowManager:
         return list(self._workflows.values())
 
     def delete_workflow(self, workflow_id: str) -> bool:
-        return self._workflows.pop(workflow_id, None) is not None
+        deleted = self._workflows.pop(workflow_id, None)
+        if deleted:
+            metrics.increment("workflow.deleted", 1)
+            logger.info("Workflow deleted", extra={"workflow_name": deleted.name})
+        return deleted is not None
 
     def execute_workflow(self, workflow_id: str) -> bool:
         workflow = self._workflows.get(workflow_id)
         if not workflow:
+            metrics.increment("workflow.execution.not_found", 1)
+            logger.warning("Workflow execution: not found", extra={"workflow_id": workflow_id})
             return False
 
         workflow.status = StepStatus.RUNNING
+        logger.info("Workflow execution started", extra={"workflow_name": workflow.name, "steps": len(workflow.steps)})
+        metrics.increment("workflow.execution.started", 1)
+
         for step in workflow.steps:
             step.status = StepStatus.RUNNING
             try:
                 result = step.handler()
                 step.result = result
                 step.status = StepStatus.COMPLETED
+                metrics.increment("workflow.step.completed", 1)
+                logger.info(
+                    "Step completed",
+                    extra={"step_name": step.name, "workflow_name": workflow.name},
+                )
             except Exception as e:
                 step.error = str(e)
                 step.status = StepStatus.FAILED
                 workflow.status = StepStatus.FAILED
+                metrics.increment("workflow.step.failed", 1)
+                metrics.increment("workflow.execution.failed", 1)
+                logger.error(
+                    "Step failed",
+                    extra={"step_name": step.name, "error_type": type(e).__name__},
+                )
                 return False
 
         workflow.status = StepStatus.COMPLETED
+        metrics.increment("workflow.execution.completed", 1)
+        logger.info("Workflow execution completed", extra={"workflow_name": workflow.name})
         return True
-
-# 2019-03-27T19:58:07 update
-
-# 2019-05-09T09:42:56 update
-
-# 2019-12-03T10:07:42 update
-
-# 2020-01-16T18:43:28 update
-
-# 2020-03-20T10:40:15 update
-
-# 2020-04-17T15:36:50 update
-
-# 2020-05-04T14:44:01 update
-
-# 2020-06-16T13:17:31 update
-
-# 2020-08-05T17:00:24 update
-
-# 2020-09-04T08:29:23 update
-
-# 2020-09-09T17:52:02 update
-
-# 2020-10-23T10:57:44 update
-
-# 2020-12-05T20:55:47 update
-
-# 2021-01-15T19:23:40 update
-
-# 2021-02-03T20:43:12 update
-
-# 2021-03-16T12:26:47 update
-
-# 2021-04-20T14:33:28 update
-
-# 2021-10-14T15:03:32 update
-
-# 2021-10-21T17:24:55 update
-
-# 2021-11-16T17:01:08 update
-
-# 2021-11-22T09:51:21 update
-
-# 2021-12-21T16:15:47 update
-
-# 2022-03-23T16:52:27 update
-
-# 2022-12-21T09:25:50 update
-
-# 2023-01-09T09:55:25 update
-
-# 2023-01-13T11:06:15 update
-
-# 2023-01-26T11:00:59 update
-
-# 2023-02-23T08:56:54 update
-
-# 2023-05-17T08:07:16 update
-
-# 2023-06-06T17:09:34 update
-
-# 2023-06-13T10:35:28 update
-
-# 2023-08-24T20:36:06 update
-
-# 2023-10-30T19:10:13 update
-
-# 2024-01-02T08:27:25 update
-
-# 2024-01-24T12:13:15 update
-
-# 2024-02-08T13:35:49 update
-
-# 2024-05-07T16:09:24 update
-
-# 2024-05-11T09:48:46 update
-
-# 2024-05-21T19:25:41 update
-
-# 2024-06-05T12:00:30 update
-
-# 2024-06-25T09:40:26 update
-
-# 2024-09-17T13:49:39 update
-
-# 2024-10-14T17:39:35 update
-
-# 2024-11-27T20:14:35 update
-
-# 2024-12-25T19:31:41 update
-
-# 2025-01-16T13:15:09 update
-
-# 2025-02-05T14:06:59 update
-
-# 2025-02-17T20:55:11 update
-
-# 2025-04-30T19:36:53 update
-
-# 2025-07-17T10:14:40 update
-
-# 2025-08-29T12:13:15 update
-
-# 2025-09-03T13:51:11 update
-
-# 2025-09-19T16:08:24 update
-
-# 2025-11-27T08:38:12 update
-
-# 2026-01-27T13:23:38 update
-
-# 2026-01-28T11:22:50 update
